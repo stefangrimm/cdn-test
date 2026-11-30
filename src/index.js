@@ -52,13 +52,16 @@ export default {
       return reply('Not a test route', 404);
     }
 
-    let origin;
-    try {
-      origin = new URL(env.DA_SC_ORIGIN);
-      if (origin.protocol !== 'https:' || origin.href !== `${origin.origin}/` ||
-          origin.origin === url.origin) throw new Error('Invalid origin');
-    } catch {
-      return reply('Configure a separate HTTPS da-sc origin', 503);
+    let target = url;
+    if (!env.DA_SC) {
+      try {
+        target = new URL(env.DA_SC_ORIGIN);
+        if (target.protocol !== 'https:' || target.href !== `${target.origin}/` ||
+            target.origin === url.origin) throw new Error('Invalid origin');
+        target.pathname = url.pathname;
+      } catch {
+        return reply('Configure the DA_SC service binding or a separate HTTPS da-sc origin', 503);
+      }
     }
 
     // Both fixtures are public upstream. Never key on or forward visitor credentials.
@@ -67,17 +70,18 @@ export default {
     const cached = await cache.match(key);
     if (cached) return toClient(cached, 'HIT');
 
-    const target = new URL(origin);
-    target.pathname = url.pathname;
     let upstream;
     try {
-      upstream = await fetch(target, {
+      const init = {
         redirect: 'manual',
         headers: {
           'X-BYO-CDN-Type': 'cloudflare',
           'X-Forwarded-Host': url.hostname,
         },
-      });
+      };
+      upstream = env.DA_SC
+        ? await env.DA_SC.fetch(new Request(target, init))
+        : await fetch(target, init);
     } catch {
       return reply('Could not reach da-sc', 502, { 'X-Test-Cache': 'BYPASS' });
     }

@@ -91,3 +91,33 @@ test('does not cache or forward unexpected upstream redirects', async (t) => {
   assert.equal(response.headers.has('Location'), false);
   assert.equal(cache.put.mock.callCount(), 0);
 });
+
+test('prefers the bound Worker and does not send visitor credentials', async (t) => {
+  const { fetch } = harness(t, async () => { throw new Error('Unexpected public fetch'); });
+  const boundFetch = t.mock.fn(async () => new Response('{}', {
+    headers: { 'CDN-Cache-Control': 'max-age=300' },
+  }));
+  const response = await request(env.FIXTURE_PATH, { headers }, {
+    ...env, DA_SC_ORIGIN: undefined, DA_SC: { fetch: boundFetch },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('X-Test-Cache'), 'MISS');
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(boundFetch.mock.callCount(), 1);
+  const [upstream] = boundFetch.mock.calls[0].arguments;
+  assert.equal(upstream.url, `${front}${env.FIXTURE_PATH}`);
+  assert.equal(upstream.redirect, 'manual');
+  assert.equal(upstream.headers.get('X-BYO-CDN-Type'), 'cloudflare');
+  assert.equal(upstream.headers.get('X-Forwarded-Host'), 'front.example');
+  assert.equal(upstream.headers.has('Authorization'), false);
+});
+
+test('does not fall back to public HTTPS if the bound Worker fails', async (t) => {
+  const { fetch } = harness(t, async () => new Response('{}'));
+  const response = await request(env.FIXTURE_PATH, { headers }, {
+    ...env, DA_SC: { fetch: async () => { throw new Error('Unavailable'); } },
+  });
+  assert.equal(response.status, 502);
+  assert.equal(response.headers.get('X-Test-Cache'), 'BYPASS');
+  assert.equal(fetch.mock.callCount(), 0);
+});

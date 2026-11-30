@@ -5,3 +5,7 @@ workers_dev = true
 preview_urls = false
 # Keep runtime variables set in the dashboard across Git-based deployments.
 keep_vars = true
+
+[[services]]
+binding = "DA_SC"
+service = "da-sc-cdn-test"
