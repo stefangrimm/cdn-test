@@ -1,0 +1,7 @@
+name = "cdn-test"
+main = "src/index.js"
+compatibility_date = "2026-11-30"
+workers_dev = true
+preview_urls = false
+# Keep runtime variables set in the dashboard across Git-based deployments.
+keep_vars = true

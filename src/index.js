@@ -1,0 +1,106 @@
+const encoder = new TextEncoder();
+const blockedPolicy = /(?:^|,)\s*(?:private|no-store|no-cache)\b/i;
+
+async function isAuthorized(request, password) {
+  const actual = request.headers.get('Authorization') ?? '';
+  const expected = `Basic ${btoa(`tester:${password}`)}`;
+  const [a, b] = await Promise.all([actual, expected].map((value) => (
+    crypto.subtle.digest('SHA-256', encoder.encode(value))
+  )));
+  return crypto.subtle.timingSafeEqual(a, b);
+}
+
+function reply(body, status, headers = {}) {
+  return new Response(body, { status, headers: { ...headers, 'Cache-Control': 'no-store' } });
+}
+
+function toClient(response, result) {
+  const headers = new Headers(response.headers);
+  for (const name of ['CDN-Cache-Control', 'Cloudflare-CDN-Cache-Control', 'Cache-Tag', 'X-Cache-Tag']) {
+    headers.delete(name);
+  }
+  headers.set('Cache-Control', 'no-store');
+  headers.set('X-Test-Cache', result);
+  return new Response(response.body, { status: response.status, headers });
+}
+
+function getSharedTtl(response) {
+  const browser = response.headers.get('Cache-Control') ?? '';
+  const cdn = response.headers.get('CDN-Cache-Control') ?? '';
+  const vary = response.headers.get('Vary') ?? '';
+  const maxAges = [...cdn.matchAll(/(?:^|,)\s*max-age\s*=\s*(\d+)\s*(?=,|$)/gi)];
+  const ttl = Number(maxAges[0]?.[1]);
+  if (![200, 404].includes(response.status) || response.headers.has('Set-Cookie') ||
+      blockedPolicy.test(browser) || blockedPolicy.test(cdn) ||
+      vary.split(',').some((name) => !['', 'accept-encoding', 'x-forwarded-host'].includes(name.trim().toLowerCase())) ||
+      maxAges.length !== 1 || !Number.isSafeInteger(ttl) || ttl <= 0) return 0;
+  return ttl;
+}
+
+export default {
+  async fetch(request, env) {
+    if (!env.TEST_PASSWORD || !/^[\x21-\x7e]+$/.test(env.TEST_PASSWORD)) {
+      return reply('Configure an ASCII test password', 503);
+    }
+    if (!await isAuthorized(request, env.TEST_PASSWORD)) {
+      return reply('Sign-in required', 401, { 'WWW-Authenticate': 'Basic realm="da-sc cache test"' });
+    }
+
+    const url = new URL(request.url);
+    if (request.method !== 'GET' || url.search ||
+        ![env.FIXTURE_PATH, env.MISSING_PATH].includes(url.pathname)) {
+      return reply('Not a test route', 404);
+    }
+
+    let origin;
+    try {
+      origin = new URL(env.DA_SC_ORIGIN);
+      if (origin.protocol !== 'https:' || origin.href !== `${origin.origin}/` ||
+          origin.origin === url.origin) throw new Error('Invalid origin');
+    } catch {
+      return reply('Configure a separate HTTPS da-sc origin', 503);
+    }
+
+    // Both fixtures are public upstream. Never key on or forward visitor credentials.
+    const key = new Request(url.href);
+    const cache = caches.default;
+    const cached = await cache.match(key);
+    if (cached) return toClient(cached, 'HIT');
+
+    const target = new URL(origin);
+    target.pathname = url.pathname;
+    let upstream;
+    try {
+      upstream = await fetch(target, {
+        redirect: 'manual',
+        headers: {
+          'X-BYO-CDN-Type': 'cloudflare',
+          'X-Forwarded-Host': url.hostname,
+        },
+      });
+    } catch {
+      return reply('Could not reach da-sc', 502, { 'X-Test-Cache': 'BYPASS' });
+    }
+    if (upstream.status >= 300 && upstream.status < 400) {
+      return reply('Unexpected redirect from da-sc', 502, { 'X-Test-Cache': 'BYPASS' });
+    }
+
+    const ttl = getSharedTtl(upstream);
+    if (!ttl) return toClient(upstream, 'BYPASS');
+
+    const copy = upstream.clone();
+    const headers = new Headers(copy.headers);
+    headers.set('Cache-Control', `public, max-age=${ttl}`);
+    // The origin request is fixed for this URL; don't vary on visitor headers.
+    headers.delete('Vary');
+    const tags = headers.get('Cache-Tag') || headers.get('X-Cache-Tag');
+    if (tags) headers.set('Cache-Tag', tags);
+
+    try {
+      await cache.put(key, new Response(copy.body, { status: copy.status, headers }));
+    } catch {
+      return toClient(upstream, 'STORE-ERROR');
+    }
+    return toClient(upstream, 'MISS');
+  },
+};
