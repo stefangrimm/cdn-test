@@ -37,6 +37,30 @@ function getSharedTtl(response) {
   return ttl;
 }
 
+async function purgeFixtures(request, url, env) {
+  if (request.method !== 'POST') return reply('Method not allowed', 405, { Allow: 'POST' });
+  if (url.search || request.headers.get('X-CDN-Test-Purge') !== '1') {
+    return reply('Send X-CDN-Test-Purge: 1 with no query string', 400);
+  }
+
+  const paths = [env.FIXTURE_PATH, env.MISSING_PATH];
+  if (paths.some((path) => !path?.startsWith('/live/')) || paths[0] === paths[1]) {
+    return reply('Configure two distinct fixture paths', 503);
+  }
+
+  try {
+    const entries = await Promise.all(paths.map(async (path) => {
+      const target = new URL(url.origin);
+      target.pathname = path;
+      const deleted = await caches.default.delete(new Request(target));
+      return { path, deleted };
+    }));
+    return reply(JSON.stringify({ entries }), 200, { 'Content-Type': 'application/json' });
+  } catch {
+    return reply('Could not reset the local cache', 502);
+  }
+}
+
 export default {
   async fetch(request, env) {
     if (!env.TEST_PASSWORD || !/^[\x21-\x7e]+$/.test(env.TEST_PASSWORD)) {
@@ -47,6 +71,7 @@ export default {
     }
 
     const url = new URL(request.url);
+    if (url.pathname === '/__cdn-test/purge') return purgeFixtures(request, url, env);
     if (request.method !== 'GET' || url.search ||
         ![env.FIXTURE_PATH, env.MISSING_PATH].includes(url.pathname)) {
       return reply('Not a test route', 404);

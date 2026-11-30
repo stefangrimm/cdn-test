@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
+    "preview": "wrangler preview",
     "check": "wrangler deploy --dry-run",
     "test": "node --test"
   },

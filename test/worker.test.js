@@ -19,6 +19,7 @@ function harness(t, respond) {
   const cache = {
     match: t.mock.fn(async (key) => entries.get(key.url)?.clone()),
     put: t.mock.fn(async (key, response) => entries.set(key.url, response.clone())),
+    delete: t.mock.fn(async (key) => entries.delete(key.url)),
   };
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'caches');
   Object.defineProperty(globalThis, 'caches', { configurable: true, value: { default: cache } });
@@ -26,7 +27,7 @@ function harness(t, respond) {
     if (descriptor) Object.defineProperty(globalThis, 'caches', descriptor);
     else delete globalThis.caches;
   });
-  return { cache, fetch: t.mock.method(globalThis, 'fetch', respond) };
+  return { cache, entries, fetch: t.mock.method(globalThis, 'fetch', respond) };
 }
 
 const request = (path, init = { headers }, config = env) => (
@@ -120,4 +121,57 @@ test('does not fall back to public HTTPS if the bound Worker fails', async (t) =
   assert.equal(response.status, 502);
   assert.equal(response.headers.get('X-Test-Cache'), 'BYPASS');
   assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('requires authentication, POST and the explicit purge header before deleting anything', async (t) => {
+  const { cache, fetch } = harness(t, async () => { throw new Error('Unexpected public fetch'); });
+  const path = '/__cdn-test/purge';
+  const confirmed = { ...headers, 'X-CDN-Test-Purge': '1' };
+  const cases = [
+    [path, { method: 'POST', headers: { 'X-CDN-Test-Purge': '1' } }, 401],
+    [path, { headers: confirmed }, 405],
+    [path, { method: 'POST', headers }, 400],
+    [`${path}?path=/anything`, { method: 'POST', headers: confirmed }, 400],
+  ];
+  for (const [url, init, status] of cases) {
+    const response = await request(url, init);
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+  }
+  assert.equal(cache.delete.mock.callCount(), 0);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('purges only the two local fixture entries and reports whether each existed', async (t) => {
+  const { cache, entries, fetch } = harness(t, async (url) => new Response('{}', {
+    status: url.pathname === env.MISSING_PATH ? 404 : 200,
+    headers: { 'CDN-Cache-Control': 'max-age=300' },
+  }));
+  for (const path of [env.FIXTURE_PATH, env.MISSING_PATH]) {
+    assert.equal((await request(path)).headers.get('X-Test-Cache'), 'MISS');
+    assert.equal((await request(path)).headers.get('X-Test-Cache'), 'HIT');
+  }
+  const unrelated = `${front}/live/org/site/unrelated.json`;
+  entries.set(unrelated, new Response('{}'));
+  const reset = () => request('/__cdn-test/purge', {
+    method: 'POST', headers: { ...headers, 'X-CDN-Test-Purge': '1' },
+  });
+  for (const deleted of [true, false]) {
+    const response = await reset();
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.deepEqual(await response.json(), {
+      entries: [env.FIXTURE_PATH, env.MISSING_PATH].map((path) => ({ path, deleted })),
+    });
+  }
+  assert.deepEqual(cache.delete.mock.calls.map(({ arguments: [key] }) => key.url), [
+    `${front}${env.FIXTURE_PATH}`, `${front}${env.MISSING_PATH}`,
+    `${front}${env.FIXTURE_PATH}`, `${front}${env.MISSING_PATH}`,
+  ]);
+  assert.equal(entries.has(unrelated), true);
+  assert.equal(fetch.mock.callCount(), 2);
+  for (const path of [env.FIXTURE_PATH, env.MISSING_PATH]) {
+    assert.equal((await request(path)).headers.get('X-Test-Cache'), 'MISS');
+  }
+  assert.equal(fetch.mock.callCount(), 4);
 });

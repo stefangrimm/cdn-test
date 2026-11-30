@@ -55,23 +55,55 @@ Set the two fixture paths in the dashboard after deploying.
 
 ## Run the smoke test
 
-Copy the `workers.dev` URL from the Worker overview or Wrangler output. Set the three shell variables below and run the requests from the same client. `curl -u tester` prompts for the password without putting it in your shell history.
+The scripts share the front Worker URL and both fixture paths in [`scripts/config.sh`](scripts/config.sh). These defaults match the current test deployment. To test a different deployment, override `FRONT_URL`, `FIXTURE_PATH`, or `MISSING_PATH` in the environment. The paths must match what is configured on the front Worker.
+
+Run the manual smoke test from the repository root. `curl -u tester` prompts for the password without putting it in your shell history.
 
 ```sh
-FRONT_URL='https://cdn-test.<your-subdomain>.workers.dev'
-FIXTURE_PATH='/live/<org>/<site>/<published-page>.json'
-MISSING_PATH='/live/<org>/<site>/<unpublished-page>.json'
-
-curl -si -u tester "$FRONT_URL$FIXTURE_PATH" # 200, X-Test-Cache: MISS
-curl -si -u tester "$FRONT_URL$FIXTURE_PATH" # 200, X-Test-Cache: HIT
-curl -si           "$FRONT_URL$FIXTURE_PATH" # 401, no JSON
-
-curl -si -u tester "$FRONT_URL$MISSING_PATH" # 404, X-Test-Cache: MISS
-curl -si -u tester "$FRONT_URL$MISSING_PATH" # 404, X-Test-Cache: HIT
-curl -si           "$FRONT_URL$MISSING_PATH" # 401, no JSON
+./scripts/smoke.sh
 ```
 
+All the commands below also work from inside `scripts/`, without the `scripts/` prefix.
+
 Start with cold URLs. If a previous run warmed them, wait for the CDN TTL to expire before expecting `MISS`. Don't add a query parameter: the harness deliberately rejects queries and all other paths. Test the deployed URL, not the dashboard editor preview.
+
+### Automated smoke test
+
+```bash
+./scripts/smoke-test.sh
+```
+
+The scripts prompt for the test password without echoing it. For non-interactive use, provide `PASSWORD` through the environment, for example from a CI secret.
+
+The script checks both status codes, cache headers, matching JSON bodies on the hit, and the front Worker's `401` challenge after each warm hit. It exits nonzero on any failure. A first `HIT` fails by default because it doesn't exercise the upstream binding. For a repeat check on already-warm entries, set `ALLOW_WARM_CACHE=1`; that run verifies reuse and access control, not a fresh upstream call.
+
+### End-to-end suite
+
+Set `DA_SC_ORIGIN` to the dedicated upstream Worker's public HTTPS URL (no path). Use a public fixture whose content will not change during the run. The suite runs the front Worker smoke checks, then requests `da-sc` directly without the front Worker's password. The direct requests are needed because the front Worker intentionally strips CDN policy and purge tags from client responses.
+
+```bash
+DA_SC_ORIGIN='https://da-sc-cdn-test.<your-subdomain>.workers.dev' ./scripts/e2e-test.sh
+```
+
+- **Front Worker:** cache hits for both `200` and `404`, client `no-store`, CDN-only headers hidden, and unauthenticated requests denied after warm-up.
+- **Direct `da-sc`:** browser and Cloudflare cache policies and a surviving purge-tag header on `200` and `404`; weak ETag calculated from the exact JSON; matching and nonmatching conditional requests; bodyless `304`; `404` still returned with `If-None-Match: *`; noncacheable `405`; and CORS preflight for `If-None-Match`.
+- **Optional redirect:** set `REDIRECT_PATH` to an EDS fixture that returns a `301` and `REDIRECT_LOCATION` to the exact expected mapped URL. Include a query in the input path to check query preservation. Otherwise the suite reports this check as skipped.
+
+`EXPECTED_CDN_TTL` defaults to `300` seconds; change it only if the fixture is supposed to use a different TTL. The test verifies that purge tags *arrive*, not that a publish invalidates them. Real publish-driven purging, token-authenticated EDS, and Cisco's Fastly/OIDC behavior need separate tests.
+
+### Resetting the test cache
+
+To reset the two fixture entries on the configured front Worker, run:
+
+```sh
+./scripts/purge-cache.sh
+```
+
+The script uses the same password prompt or `PASSWORD` environment variable as the tests. It calls `POST /__cdn-test/purge` and deletes only `FIXTURE_PATH` and `MISSING_PATH`. You don't need to pass either path to this script. The response lists both paths: `deleted: false` means there was no entry at that location. Set `RESET_CACHE=1` when running either test script to reset the entries before its cache checks. Leave `ALLOW_WARM_CACHE` off if you want to require a `MISS` after the reset.
+
+The reset applies **only to the Cloudflare data center handling the request**. Run the reset and tests from the same client and hostname. It does not purge `da-sc`, EDS, or other Cloudflare data centers. Do not use it to test whether an EDS publish triggered a purge.
+
+On `workers.dev`, there is no zone in your account to select in the purge dashboard, and redeploying is not a cache reset. If this Worker is on a custom hostname in a **disposable zone you own**, **Caching → Configuration → Purge Everything** clears the whole zone, not just this Worker. See [Cloudflare's Cache API purge documentation](https://developers.cloudflare.com/workers/reference/how-the-cache-works/#purge-assets-stored-with-the-cache-api).
 
 ### Troubleshooting
 
