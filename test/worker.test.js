@@ -236,3 +236,26 @@ test('resets and refills a warm fixture in the same authenticated request', asyn
   assert.equal(hit.headers.get('X-Test-Cache'), 'HIT');
   assert.deepEqual(await hit.json(), { fresh: true });
 });
+
+test('isolates cache entries between test runs without changing the upstream request', async (t) => {
+  const { entries, fetch } = harness(t, async (url, init) => {
+    assert.equal(url.search, '');
+    assert.equal(new Headers(init.headers).has('X-CDN-Test-Run'), false);
+    return new Response('{}', { headers: { 'CDN-Cache-Control': 'max-age=300' } });
+  });
+  const regularKey = `${front}${env.FIXTURE_PATH}`;
+  entries.set(regularKey, new Response('{"previous":true}'));
+  for (const run of ['a'.repeat(32), 'b'.repeat(32)]) {
+    const runHeaders = { ...headers, 'X-CDN-Test-Run': run };
+    const miss = await request(env.FIXTURE_PATH, { headers: { ...runHeaders, 'X-CDN-Test-Reset': '1' } });
+    assert.equal(miss.headers.get('X-Test-Cache-Run'), run);
+    assert.equal(miss.headers.get('X-Test-Cache'), 'MISS');
+    const hit = await request(env.FIXTURE_PATH, { headers: runHeaders });
+    assert.equal(hit.headers.get('X-Test-Cache-Run'), run);
+    assert.equal(hit.headers.get('X-Test-Cache'), 'HIT');
+    assert.equal((await request(env.FIXTURE_PATH, { headers: { 'X-CDN-Test-Run': run } })).status, 401);
+  }
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(entries.size, 3);
+  assert.deepEqual(await entries.get(regularKey).json(), { previous: true });
+});

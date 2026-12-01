@@ -104,7 +104,7 @@ To reset the two fixture entries on the configured front Worker, run:
 
 The script uses the same password prompt or `PASSWORD` environment variable as the tests. It calls `POST /__cdn-test/purge` and deletes only `FIXTURE_PATH` and `MISSING_PATH`. You don't need to pass either path to this script. The response lists both paths: `deleted: false` means there was no entry at that location.
 
-For a cold-cache test, run `RESET_CACHE=1 ./scripts/e2e-test.sh` or `RESET_CACHE=1 ./scripts/smoke-test.sh`. The first authenticated request for each fixture asks the front Worker to delete and refill that entry in the same request, so an earlier purge at a different location cannot leave that request hitting a warm entry. The script requires a confirmed reset and a `MISS`, then checks for a `HIT` without the reset header. This requires the updated front Worker.
+For a cold-cache test, run `RESET_CACHE=1 ./scripts/e2e-test.sh` or `RESET_CACHE=1 ./scripts/smoke-test.sh`. The script uses a fresh cache key per run and fixture. The first request resets and fills that entry; follow-up requests use the same key without asking for another reset. If traffic moves to another Cloudflare location, the suite can warm the entry there and accept a hit there: a previous run cannot have populated the new key. This requires the updated front Worker. Run-specific entries expire at the normal TTL; the standalone purge only removes the two regular fixture keys.
 
 Both reset methods apply **only to the Cloudflare data center handling the request**. They do not purge `da-sc`, EDS, or other Cloudflare data centers. Do not use them to test whether an EDS publish triggered a purge.
 

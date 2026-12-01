@@ -14,13 +14,15 @@ function reply(body, status, headers = {}) {
   return new Response(body, { status, headers: { ...headers, 'Cache-Control': 'no-store' } });
 }
 
-function toClient(response, result, reset = false) {
+function toClient(response, result, { reset, run } = {}) {
   const headers = new Headers(response.headers);
   for (const name of ['CDN-Cache-Control', 'Cloudflare-CDN-Cache-Control', 'Cache-Tag', 'X-Cache-Tag', 'X-Test-Cache-Reset']) {
     headers.delete(name);
   }
   headers.set('Cache-Control', 'no-store');
   headers.set('X-Test-Cache', result);
+  headers.delete('X-Test-Cache-Run');
+  if (run) headers.set('X-Test-Cache-Run', run);
   if (reset) headers.set('X-Test-Cache-Reset', '1');
   return new Response(response.body, { status: response.status, headers });
 }
@@ -92,7 +94,13 @@ export default {
     }
 
     // Both fixtures use the same upstream identity. Never key on or forward visitor credentials.
-    const key = new Request(url.href);
+    const cacheUrl = new URL(url);
+    const run = request.headers.get('X-CDN-Test-Run');
+    if (run !== null) {
+      if (!/^[a-f0-9]{32}$/.test(run)) return reply('Invalid cache test run ID', 400);
+      cacheUrl.searchParams.set('__cdn_test_run', run);
+    }
+    const key = new Request(cacheUrl);
     const cache = caches.default;
     const reset = request.headers.get('X-CDN-Test-Reset') === '1';
     if (reset) {
@@ -103,7 +111,7 @@ export default {
       }
     } else {
       const cached = await cache.match(key);
-      if (cached) return toClient(cached, 'HIT');
+      if (cached) return toClient(cached, 'HIT', { run });
     }
 
     let upstream;
@@ -143,6 +151,6 @@ export default {
     } catch {
       return toClient(upstream, 'STORE-ERROR');
     }
-    return toClient(upstream, 'MISS', reset);
+    return toClient(upstream, 'MISS', { reset, run });
   },
 };
