@@ -79,6 +79,7 @@ export default {
 
     let target = url;
     if (!env.DA_SC) {
+      if (env.EDS_SITE_TOKEN) return reply('Configure the DA_SC service binding for EDS site-token access', 503);
       try {
         target = new URL(env.DA_SC_ORIGIN);
         if (target.protocol !== 'https:' || target.href !== `${target.origin}/` ||
@@ -89,7 +90,7 @@ export default {
       }
     }
 
-    // Both fixtures are public upstream. Never key on or forward visitor credentials.
+    // Both fixtures use the same upstream identity. Never key on or forward visitor credentials.
     const key = new Request(url.href);
     const cache = caches.default;
     const cached = await cache.match(key);
@@ -97,12 +98,14 @@ export default {
 
     let upstream;
     try {
+      const headers = {
+        'X-BYO-CDN-Type': 'cloudflare',
+        'X-Forwarded-Host': url.hostname,
+      };
+      if (env.EDS_SITE_TOKEN) headers.Authorization = `token ${env.EDS_SITE_TOKEN}`;
       const init = {
         redirect: 'manual',
-        headers: {
-          'X-BYO-CDN-Type': 'cloudflare',
-          'X-Forwarded-Host': url.hostname,
-        },
+        headers,
       };
       upstream = env.DA_SC
         ? await env.DA_SC.fetch(new Request(target, init))

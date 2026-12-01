@@ -7,15 +7,16 @@ fail() {
   exit 1
 }
 
+script_dir=.
+if [[ ${BASH_SOURCE[0]} == */* ]]; then script_dir=${BASH_SOURCE[0]%/*}; fi
+source "$script_dir/config.sh"
+
 [[ ${DA_SC_ORIGIN:-} =~ ^https://[^/?#@[:space:]]+/?$ ]] || fail 'Set DA_SC_ORIGIN to the public HTTPS origin of da-sc-cdn-test.'
 [[ ${EXPECTED_CDN_TTL:-300} =~ ^[1-9][0-9]*$ ]] || fail 'EXPECTED_CDN_TTL must be a positive number of seconds.'
 [[ -z ${REDIRECT_PATH:-} && -z ${REDIRECT_LOCATION:-} ||
    ${REDIRECT_PATH:-} == /live/* && -n ${REDIRECT_LOCATION:-} ]] ||
   fail 'Set both REDIRECT_PATH and REDIRECT_LOCATION, or leave both unset.'
 
-script_dir=.
-if [[ ${BASH_SOURCE[0]} == */* ]]; then script_dir=${BASH_SOURCE[0]%/*}; fi
-source "$script_dir/config.sh"
 bash "$script_dir/smoke-test.sh"
 unset PASSWORD
 

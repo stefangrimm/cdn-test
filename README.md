@@ -3,17 +3,17 @@
 A small Cloudflare Worker for testing `da-sc` caching without Cloud Manager or a customer environment. It checks a test password **before** looking in Cloudflare's Cache API. On a miss, it calls the dedicated `da-sc-cdn-test` Worker through a service binding. No custom domain or Cloudflare Access is required.
 
 ```text
-curl → cdn-test (Basic auth → cache lookup) → da-sc-cdn-test → public EDS fixture
+curl → cdn-test (Basic auth → cache lookup) → da-sc-cdn-test → EDS fixture
 ```
 
-Use only public synthetic fixtures. The password protects this test endpoint, not the public EDS origin or any public upstream Worker URL. This project does not send an EDS site token or enable push invalidation.
+Use only synthetic fixtures. The password protects this test endpoint. To protect content at the EDS origin too, use [EDS site authentication](#test-a-protected-eds-fixture).
 
 ## Requirements
 
 - Node.js 22+ and npm.
 - A Cloudflare account with Workers enabled. The Free plan is enough for the smoke test.
 - A `da-sc-cdn-test` Worker running the EDS cache code you want to test, deployed in the same Cloudflare account as the front Worker. Deploy it from the `da-sc` checkout with `npm run deploy:cdn-test`.
-- Two URLs on an approved public EDS site: a published Structured Content fixture and a path that does not exist. Use `/live/<org>/<site>/<path>.json` for both.
+- Two URLs on an approved EDS test site: a published Structured Content fixture and a path that does not exist. Use `/live/<org>/<site>/<path>.json` for both.
 
 ## Install and configure
 
@@ -30,6 +30,7 @@ Set these under **Settings → Variables and Secrets** on the deployed Worker:
 | `FIXTURE_PATH` | Full Worker pathname of the published fixture. |
 | `MISSING_PATH` | Full Worker pathname that EDS returns as `404`. |
 | `TEST_PASSWORD` | Random ASCII password. Set it as a Worker secret, not in `wrangler.toml`. The username is `tester`. |
+| `EDS_SITE_TOKEN` | Optional Worker secret: the site token value for a protected test site. Requires the `DA_SC` binding. |
 
 Use text variables for the paths and a **Secret** for `TEST_PASSWORD`. `wrangler.toml` keeps dashboard variables across deployments and declares the `DA_SC` service binding, so redeploys keep using `da-sc-cdn-test`.
 
@@ -79,10 +80,10 @@ The script checks both status codes, cache headers, matching JSON bodies on the 
 
 ### End-to-end suite
 
-Set `DA_SC_ORIGIN` to the dedicated upstream Worker's public HTTPS URL (no path). Use a public fixture whose content will not change during the run. The suite runs the front Worker smoke checks, then requests `da-sc` directly without the front Worker's password. The direct requests are needed because the front Worker intentionally strips CDN policy and purge tags from client responses.
+The E2E suite reads `DA_SC_ORIGIN` from `scripts/config.sh` unless you override it in the environment. It must be the dedicated upstream Worker's public HTTPS URL, without a path. Use a public fixture whose content will not change during the run. The suite runs the front Worker smoke checks, then requests `da-sc` directly without the front Worker's password. The direct requests are needed because the front Worker intentionally strips CDN policy and purge tags from client responses.
 
 ```bash
-DA_SC_ORIGIN='https://da-sc-cdn-test.<your-subdomain>.workers.dev' ./scripts/e2e-test.sh
+./scripts/e2e-test.sh
 ```
 
 - **Front Worker:** cache hits for both `200` and `404`, client `no-store`, CDN-only headers hidden, and unauthenticated requests denied after warm-up.
@@ -111,6 +112,14 @@ On `workers.dev`, there is no zone in your account to select in the purge dashbo
 - **`STORE-ERROR` or repeated `MISS`:** Check the Worker logs and make sure you're testing the same URL from the same Cloudflare location. The Cache API is local to a data center. Disable Cloudflare Access on this test Worker if it was enabled: Cloudflare documents that Access-fronted Workers cannot use the classic Cache API.
 - **Unexpected `503`:** Check the ASCII password secret and the `DA_SC` binding or HTTPS origin setting. Never put credentials in the upstream URL.
 
+## Test a protected EDS fixture
+
+`./scripts/eds-authorization.sh <org> <site>` creates an EDS site token and adds its ID to the existing site access settings. This changes access for the entire EDS site, so use a disposable site. The script prompts for the Admin API credential, accepts an exported `EDS_ADMIN_TOKEN`, or reads the token from stdin. On macOS, copy only the `auth_token` cookie value, then run `pbpaste | ./scripts/eds-authorization.sh <org> <site>`. It requires `jq` and prints the new site token value to stdout; save it securely and keep it out of logs. Check the exit status before using the value: it is printed even if activation fails, so a failed update does not lose the newly created token.
+
+1. On the front Worker, set `EDS_SITE_TOKEN` as a secret using the token **value**, without the `token ` prefix. Keep `TEST_PASSWORD` separate. The front Worker sends the site token only on authenticated cache misses and only through the `DA_SC` binding.
+2. With the upstream flag still off, verify that anonymous requests to the direct `da-sc` and EDS URLs return `401`. Then make the dedicated `da-sc-cdn-test` upstream private (disable public routes, including `workers.dev`) before enabling `ENABLE_EDS_AUTH_CACHE_AND_PUSH_INVALIDATION` there. The service binding still works without a public URL. With the flag off, `da-sc` returns `private, no-store` for token requests and the front Worker reports `BYPASS`. The front Worker does not request push invalidation.
+3. Use cold fixture entries after switching modes. Run `RESET_CACHE=1 ./scripts/smoke-test.sh` to reset and exercise the front cache. The direct-origin checks in `e2e-test.sh` are for public fixtures and do not send a site token.
+
 ## What this does not prove
 
-This verifies the harness's login-before-cache behavior, including cached `404`s, and exercises the real Cloudflare cache headers returned through `da-sc`. It does not verify Cisco's login setup, EDS token-authenticated caching, or a real EDS-driven purge. For the latter, attach a hostname in a disposable Cloudflare zone and use an EDS test site you can publish to and configure. See [EDS push invalidation for Cloudflare](https://www.aem.live/docs/setup-byo-cdn-push-invalidation-for-cloudflare). EDS documents full-zone purges on non-Enterprise plans, so don't register a shared zone for this test.
+This verifies the harness's login-before-cache behavior, including cached `404`s, and exercises the real Cloudflare cache headers returned through `da-sc`. It does not verify Cisco's login setup or a real EDS-driven purge. For the latter, attach a hostname in a disposable Cloudflare zone and use an EDS test site you can publish to and configure. See [EDS push invalidation for Cloudflare](https://www.aem.live/docs/setup-byo-cdn-push-invalidation-for-cloudflare). EDS documents full-zone purges on non-Enterprise plans, so don't register a shared zone for this test.

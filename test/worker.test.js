@@ -123,6 +123,37 @@ test('does not fall back to public HTTPS if the bound Worker fails', async (t) =
   assert.equal(fetch.mock.callCount(), 0);
 });
 
+test('only sends the EDS site token on an authorized cache miss', async (t) => {
+  const { cache, fetch } = harness(t, async () => { throw new Error('Unexpected public fetch'); });
+  const boundFetch = t.mock.fn(async () => new Response('{"fixture":"protected"}', {
+    headers: { 'CDN-Cache-Control': 'max-age=300' },
+  }));
+  const config = { ...env, EDS_SITE_TOKEN: 'test-eds-token', DA_SC: { fetch: boundFetch } };
+  assert.equal((await request(env.FIXTURE_PATH, {}, config)).status, 401);
+  assert.equal(cache.match.mock.callCount(), 0);
+  assert.equal(boundFetch.mock.callCount(), 0);
+
+  const first = await request(env.FIXTURE_PATH, { headers }, config);
+  assert.equal(first.headers.get('X-Test-Cache'), 'MISS');
+  const [upstream] = boundFetch.mock.calls[0].arguments;
+  assert.equal(upstream.headers.get('Authorization'), 'token test-eds-token');
+  assert.equal(cache.put.mock.calls[0].arguments[0].headers.has('Authorization'), false);
+
+  const hit = await request(env.FIXTURE_PATH, { headers }, config);
+  assert.equal(hit.headers.get('X-Test-Cache'), 'HIT');
+  assert.deepEqual(await hit.json(), { fixture: 'protected' });
+  for (const init of [{}, { headers: { Authorization: 'Basic invalid' } }]) {
+    const denied = await request(env.FIXTURE_PATH, init, config);
+    assert.equal(denied.status, 401);
+    assert.equal(await denied.text(), 'Sign-in required');
+  }
+  assert.equal(cache.match.mock.callCount(), 2);
+  assert.equal(boundFetch.mock.callCount(), 1);
+  const noBinding = await request(env.FIXTURE_PATH, { headers }, { ...config, DA_SC: undefined });
+  assert.equal(noBinding.status, 503);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
 test('requires authentication, POST and the explicit purge header before deleting anything', async (t) => {
   const { cache, fetch } = harness(t, async () => { throw new Error('Unexpected public fetch'); });
   const path = '/__cdn-test/purge';
