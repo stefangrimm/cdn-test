@@ -206,3 +206,33 @@ test('purges only the two local fixture entries and reports whether each existed
   }
   assert.equal(fetch.mock.callCount(), 4);
 });
+
+test('resets and refills a warm fixture in the same authenticated request', async (t) => {
+  const { cache, entries } = harness(t, async (url, init) => {
+    assert.equal(entries.has(`${front}${url.pathname}`), false);
+    assert.equal(new Headers(init.headers).has('X-CDN-Test-Reset'), false);
+    return new Response('{"fresh":true}', {
+      status: 404, headers: { 'CDN-Cache-Control': 'max-age=300' },
+    });
+  });
+  const publishedKey = `${front}${env.FIXTURE_PATH}`;
+  entries.set(publishedKey, new Response('{}'));
+  entries.set(`${front}${env.MISSING_PATH}`, new Response('{"stale":true}', { status: 404 }));
+
+  const reset = { 'X-CDN-Test-Reset': '1' };
+  assert.equal((await request(env.MISSING_PATH, { headers: reset })).status, 401);
+  assert.equal(cache.delete.mock.callCount(), 0);
+
+  const miss = await request(env.MISSING_PATH, { headers: { ...headers, ...reset } });
+  assert.equal(miss.status, 404);
+  assert.equal(miss.headers.get('X-Test-Cache-Reset'), '1');
+  assert.equal(miss.headers.get('X-Test-Cache'), 'MISS');
+  assert.deepEqual(await miss.json(), { fresh: true });
+  assert.equal(cache.delete.mock.callCount(), 1);
+  assert.equal(entries.has(publishedKey), true);
+
+  const hit = await request(env.MISSING_PATH);
+  assert.equal(hit.headers.has('X-Test-Cache-Reset'), false);
+  assert.equal(hit.headers.get('X-Test-Cache'), 'HIT');
+  assert.deepEqual(await hit.json(), { fresh: true });
+});

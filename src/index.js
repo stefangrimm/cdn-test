@@ -14,13 +14,14 @@ function reply(body, status, headers = {}) {
   return new Response(body, { status, headers: { ...headers, 'Cache-Control': 'no-store' } });
 }
 
-function toClient(response, result) {
+function toClient(response, result, reset = false) {
   const headers = new Headers(response.headers);
-  for (const name of ['CDN-Cache-Control', 'Cloudflare-CDN-Cache-Control', 'Cache-Tag', 'X-Cache-Tag']) {
+  for (const name of ['CDN-Cache-Control', 'Cloudflare-CDN-Cache-Control', 'Cache-Tag', 'X-Cache-Tag', 'X-Test-Cache-Reset']) {
     headers.delete(name);
   }
   headers.set('Cache-Control', 'no-store');
   headers.set('X-Test-Cache', result);
+  if (reset) headers.set('X-Test-Cache-Reset', '1');
   return new Response(response.body, { status: response.status, headers });
 }
 
@@ -93,8 +94,17 @@ export default {
     // Both fixtures use the same upstream identity. Never key on or forward visitor credentials.
     const key = new Request(url.href);
     const cache = caches.default;
-    const cached = await cache.match(key);
-    if (cached) return toClient(cached, 'HIT');
+    const reset = request.headers.get('X-CDN-Test-Reset') === '1';
+    if (reset) {
+      try {
+        await cache.delete(key);
+      } catch {
+        return reply('Could not reset the local fixture cache', 502);
+      }
+    } else {
+      const cached = await cache.match(key);
+      if (cached) return toClient(cached, 'HIT');
+    }
 
     let upstream;
     try {
@@ -133,6 +143,6 @@ export default {
     } catch {
       return toClient(upstream, 'STORE-ERROR');
     }
-    return toClient(upstream, 'MISS');
+    return toClient(upstream, 'MISS', reset);
   },
 };

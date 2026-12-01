@@ -11,6 +11,22 @@ script_dir=.
 if [[ ${BASH_SOURCE[0]} == */* ]]; then script_dir=${BASH_SOURCE[0]%/*}; fi
 source "$script_dir/config.sh"
 
+[[ $# == 0 || ( $# == 1 && $1 == --public ) ]] || fail 'Usage: e2e-test.sh [--public]'
+
+if [[ $# == 0 ]]; then
+  [[ "$PROTECTED_EDS_FIXTURE_URL" =~ ^https://[a-zA-Z0-9-]+\.aem\.live/[^?#[:space:]]+$ ]] ||
+    fail 'Set PROTECTED_EDS_FIXTURE_URL to the direct .aem.live URL of the published HTML fixture.'
+  bash "$script_dir/smoke-test.sh"
+  unset PASSWORD
+  status=$(curl -q --silent --show-error --connect-timeout 10 --max-time 30 \
+    --output /dev/null --write-out '%{http_code}' -- "$PROTECTED_EDS_FIXTURE_URL") ||
+    fail 'Protected EDS fixture: direct anonymous request failed.'
+  [[ "$status" == 401 ]] || fail "Protected EDS fixture: expected HTTP 401 without a token, got $status."
+  printf 'PASS: protected EDS HTML fixture — direct anonymous HTTP 401\n'
+  printf 'SKIP: direct da-sc header checks — public-fixture mode only\n'
+  exit 0
+fi
+
 [[ ${DA_SC_ORIGIN:-} =~ ^https://[^/?#@[:space:]]+/?$ ]] || fail 'Set DA_SC_ORIGIN to the public HTTPS origin of da-sc-cdn-test.'
 [[ ${EXPECTED_CDN_TTL:-300} =~ ^[1-9][0-9]*$ ]] || fail 'EXPECTED_CDN_TTL must be a positive number of seconds.'
 [[ -z ${REDIRECT_PATH:-} && -z ${REDIRECT_LOCATION:-} ||

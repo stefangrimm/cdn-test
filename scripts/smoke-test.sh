@@ -41,10 +41,16 @@ header() {
   ' "$response_headers"
 }
 
+cache_location() {
+  local ray=$1
+  if [[ "$ray" =~ -([A-Z]{3})$ ]]; then printf '%s' "${BASH_REMATCH[1]}"; fi
+}
+
 send() {
   local access=$1 url=$2
+  shift 2
   : > "$body"
-  test_curl "$access" --dump-header "$response_headers" --output "$body" --write-out '%{http_code}' -- "$url"
+  test_curl "$access" --dump-header "$response_headers" --output "$body" --write-out '%{http_code}' "$@" -- "$url"
 }
 
 check_client_headers() {
@@ -56,14 +62,23 @@ check_client_headers() {
 }
 
 check_fixture() {
-  local label=$1 path=$2 expected_status=$3 status cache
+  local label=$1 path=$2 expected_status=$3 status cache attempt first_ray first_location next_ray next_location next_cache
   local url="$origin$path"
 
-  status=$(send authenticated "$url") || fail "$label: first authenticated request failed."
+  if [[ ${RESET_CACHE:-0} == 1 ]]; then
+    status=$(send authenticated "$url" --header 'X-CDN-Test-Reset: 1') || fail "$label: reset request failed."
+  else
+    status=$(send authenticated "$url") || fail "$label: first authenticated request failed."
+  fi
   [[ "$status" == "$expected_status" ]] || fail "$label: expected HTTP $expected_status, got $status."
   cache=$(header X-Test-Cache)
+  first_ray=$(header CF-Ray)
+  first_location=$(cache_location "$first_ray")
+  if [[ ${RESET_CACHE:-0} == 1 && ( "$cache" != MISS || "$(header X-Test-Cache-Reset)" != 1 ) ]]; then
+    fail "$label: expected a confirmed reset and MISS, got ${cache:-no cache header} (CF-Ray=${first_ray:-unknown}). Check the deployed front Worker and upstream cache policy."
+  fi
   if [[ "$cache" == HIT && ${ALLOW_WARM_CACHE:-0} != 1 ]]; then
-    fail "$label: first request hit a warm cache. Wait for expiry or set ALLOW_WARM_CACHE=1 to check reuse only."
+    fail "$label: first request hit a warm cache (CF-Ray=${first_ray:-unknown}). Use RESET_CACHE=1 or set ALLOW_WARM_CACHE=1 to check reuse only."
   fi
   [[ "$cache" == MISS || "$cache" == HIT ]] || fail "$label: expected MISS or HIT, got ${cache:-no X-Test-Cache header}."
   check_client_headers "$label first request"
@@ -74,11 +89,30 @@ check_fixture() {
     "$body" "$expected_status" || fail "$label: unexpected JSON body."
   cp "$body" "$tmp_dir/first-body"
 
-  status=$(send authenticated "$url") || fail "$label: second authenticated request failed."
-  [[ "$status" == "$expected_status" && "$(header X-Test-Cache)" == HIT ]] ||
-    fail "$label: expected HTTP $expected_status and HIT on the second request; got HTTP $status, cache ${cache:-unknown} on the first and $(header X-Test-Cache) on the second."
-  check_client_headers "$label cache hit"
-  cmp -s "$tmp_dir/first-body" "$body" || fail "$label: cached body differs from the first response."
+  for attempt in 1 2 3 4; do
+    status=$(send authenticated "$url") || fail "$label: cache verification request failed."
+    next_cache=$(header X-Test-Cache)
+    next_ray=$(header CF-Ray)
+    next_location=$(cache_location "$next_ray")
+    [[ "$status" == "$expected_status" && ( "$next_cache" == MISS || "$next_cache" == HIT ) ]] ||
+      fail "$label: expected HTTP $expected_status and HIT, got HTTP $status and ${next_cache:-no cache header} (CF-Ray=${next_ray:-unknown})."
+    check_client_headers "$label cache verification"
+    cmp -s "$tmp_dir/first-body" "$body" || fail "$label: response body changed between requests."
+    if [[ -n "$first_location" && -n "$next_location" && "$first_location" != "$next_location" ]]; then
+      printf 'NOTE: %s routed from %s to %s (%s); retrying cache verification.\n' "$label" "$first_location" "$next_location" "$next_cache" >&2
+      if [[ "$next_cache" == MISS ]]; then
+        cache=$next_cache
+        first_location=$next_location
+        first_ray=$next_ray
+      fi
+      continue
+    fi
+    [[ "$next_cache" == HIT ]] ||
+      fail "$label: $cache → MISS with no observed location change (CF-Ray=${first_ray:-unknown} → ${next_ray:-unknown}); the cache did not return the stored response."
+    break
+  done
+  [[ "$next_cache" == HIT && ( -z "$first_location" || -z "$next_location" || "$first_location" == "$next_location" ) ]] ||
+    fail "$label: could not verify a cache hit at the warmed location after $attempt requests."
 
   status=$(send anonymous "$url") || fail "$label: anonymous request failed."
   [[ "$status" == 401 ]] || fail "$label: expected HTTP 401 without credentials, got $status."
@@ -88,15 +122,6 @@ check_fixture() {
 
   printf 'PASS: %s — HTTP %s %s → HIT; anonymous 401\n' "$label" "$expected_status" "$cache"
 }
-
-if [[ ${RESET_CACHE:-0} == 1 ]]; then
-  status=$(purge_test_cache --output "$body" --write-out '%{http_code}') ||
-    fail 'Local cache reset request failed.'
-  [[ "$status" == 200 ]] || fail "Local cache reset: expected HTTP 200, got $status."
-  node -e 'try { const { entries } = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); if (!Array.isArray(entries) || entries.length !== 2 || !process.argv.slice(2).every(path => entries.some(entry => entry.path === path && typeof entry.deleted === "boolean"))) process.exit(1); } catch { process.exit(1); }' \
-    "$body" "$FIXTURE_PATH" "$MISSING_PATH" || fail 'Local cache reset returned unexpected fixture paths.'
-  printf 'PASS: local cache reset completed\n'
-fi
 
 check_fixture 'Published fixture' "$FIXTURE_PATH" 200
 check_fixture 'Missing fixture' "$MISSING_PATH" 404

@@ -80,11 +80,13 @@ The script checks both status codes, cache headers, matching JSON bodies on the 
 
 ### End-to-end suite
 
-The E2E suite reads `DA_SC_ORIGIN` from `scripts/config.sh` unless you override it in the environment. It must be the dedicated upstream Worker's public HTTPS URL, without a path. Use a public fixture whose content will not change during the run. The suite runs the front Worker smoke checks, then requests `da-sc` directly without the front Worker's password. The direct requests are needed because the front Worker intentionally strips CDN policy and purge tags from client responses.
+By default, the suite tests a [protected EDS fixture](#test-a-protected-eds-fixture). It checks `MISS → HIT → anonymous 401` on the front Worker for both fixtures, then confirms that the direct `.aem.live` HTML URL returns `401` without a token. The HTML URL comes from `PROTECTED_EDS_FIXTURE_URL` in `scripts/config.sh`. If you override `FIXTURE_PATH`, also set `PROTECTED_EDS_FIXTURE_URL` to the matching HTML URL.
 
 ```bash
-./scripts/e2e-test.sh
+RESET_CACHE=1 ./scripts/e2e-test.sh
 ```
+
+To check HTTP headers with a **public** fixture instead, run `./scripts/e2e-test.sh --public`. This mode runs the smoke checks, then calls the public HTTPS origin configured as `DA_SC_ORIGIN` to inspect the policies and tags the front Worker strips. Use a fixture whose content will not change during the run.
 
 - **Front Worker:** cache hits for both `200` and `404`, client `no-store`, CDN-only headers hidden, and unauthenticated requests denied after warm-up.
 - **Direct `da-sc`:** browser and Cloudflare cache policies and a surviving purge-tag header on `200` and `404`; weak ETag calculated from the exact JSON; matching and nonmatching conditional requests; bodyless `304`; `404` still returned with `If-None-Match: *`; noncacheable `405`; and CORS preflight for `If-None-Match`.
@@ -100,16 +102,18 @@ To reset the two fixture entries on the configured front Worker, run:
 ./scripts/purge-cache.sh
 ```
 
-The script uses the same password prompt or `PASSWORD` environment variable as the tests. It calls `POST /__cdn-test/purge` and deletes only `FIXTURE_PATH` and `MISSING_PATH`. You don't need to pass either path to this script. The response lists both paths: `deleted: false` means there was no entry at that location. Set `RESET_CACHE=1` when running either test script to reset the entries before its cache checks. Leave `ALLOW_WARM_CACHE` off if you want to require a `MISS` after the reset.
+The script uses the same password prompt or `PASSWORD` environment variable as the tests. It calls `POST /__cdn-test/purge` and deletes only `FIXTURE_PATH` and `MISSING_PATH`. You don't need to pass either path to this script. The response lists both paths: `deleted: false` means there was no entry at that location.
 
-The reset applies **only to the Cloudflare data center handling the request**. Run the reset and tests from the same client and hostname. It does not purge `da-sc`, EDS, or other Cloudflare data centers. Do not use it to test whether an EDS publish triggered a purge.
+For a cold-cache test, run `RESET_CACHE=1 ./scripts/e2e-test.sh` or `RESET_CACHE=1 ./scripts/smoke-test.sh`. The first authenticated request for each fixture asks the front Worker to delete and refill that entry in the same request, so an earlier purge at a different location cannot leave that request hitting a warm entry. The script requires a confirmed reset and a `MISS`, then checks for a `HIT` without the reset header. This requires the updated front Worker.
+
+Both reset methods apply **only to the Cloudflare data center handling the request**. They do not purge `da-sc`, EDS, or other Cloudflare data centers. Do not use them to test whether an EDS publish triggered a purge.
 
 On `workers.dev`, there is no zone in your account to select in the purge dashboard, and redeploying is not a cache reset. If this Worker is on a custom hostname in a **disposable zone you own**, **Caching → Configuration → Purge Everything** clears the whole zone, not just this Worker. See [Cloudflare's Cache API purge documentation](https://developers.cloudflare.com/workers/reference/how-the-cache-works/#purge-assets-stored-with-the-cache-api).
 
 ### Troubleshooting
 
 - **`BYPASS`:** Check the upstream Worker's deployment and logs. If it has a public URL, inspect the response with `curl -si -H 'X-BYO-CDN-Type: cloudflare' -H 'X-Forwarded-Host: <front-hostname>' "<upstream-origin>$FIXTURE_PATH"`. The harness requires a positive `max-age` in `CDN-Cache-Control`; it will not override a private or non-cacheable response. A Worker-generated `502` can also mean the upstream was unreachable or redirected.
-- **`STORE-ERROR` or repeated `MISS`:** Check the Worker logs and make sure you're testing the same URL from the same Cloudflare location. The Cache API is local to a data center. Disable Cloudflare Access on this test Worker if it was enabled: Cloudflare documents that Access-fronted Workers cannot use the classic Cache API.
+- **`STORE-ERROR` or repeated `MISS`:** Compare the location suffixes in the `CF-Ray` headers. The smoke test retries a bounded number of times when the suffix changes, but still fails on consecutive misses with no observed location change. A successful reset only confirms the request completed at the reported location. If misses repeat at the same location, check the Worker logs for cache-write failures. Cloudflare Access must be off for this Worker to use the classic Cache API.
 - **Unexpected `503`:** Check the ASCII password secret and the `DA_SC` binding or HTTPS origin setting. Never put credentials in the upstream URL.
 
 ## Test a protected EDS fixture
@@ -118,7 +122,7 @@ On `workers.dev`, there is no zone in your account to select in the purge dashbo
 
 1. On the front Worker, set `EDS_SITE_TOKEN` as a secret using the token **value**, without the `token ` prefix. Keep `TEST_PASSWORD` separate. The front Worker sends the site token only on authenticated cache misses and only through the `DA_SC` binding.
 2. With the upstream flag still off, verify that anonymous requests to the direct `da-sc` and EDS URLs return `401`. Then make the dedicated `da-sc-cdn-test` upstream private (disable public routes, including `workers.dev`) before enabling `ENABLE_EDS_AUTH_CACHE_AND_PUSH_INVALIDATION` there. The service binding still works without a public URL. With the flag off, `da-sc` returns `private, no-store` for token requests and the front Worker reports `BYPASS`. The front Worker does not request push invalidation.
-3. Use cold fixture entries after switching modes. Run `RESET_CACHE=1 ./scripts/smoke-test.sh` to reset and exercise the front cache. The direct-origin checks in `e2e-test.sh` are for public fixtures and do not send a site token.
+3. Use cold fixture entries after switching modes. Run `RESET_CACHE=1 ./scripts/e2e-test.sh`. The default protected mode checks the HTML origin directly and leaves the dedicated `da-sc` upstream private.
 
 ## What this does not prove
 
